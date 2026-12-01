@@ -11,10 +11,11 @@ then open http://localhost:8000/docs for the interactive demo.
 from __future__ import annotations
 
 from fastapi import FastAPI, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, RedirectResponse
 
 from . import core
-from .core import DomainError, Slot
+from .core import DomainError, Slot, SURROGATE_MAX, SURROGATE_MIN
 from .schemas import (
     AppendResult,
     GroupIn,
@@ -50,6 +51,60 @@ async def domain_error_handler(_: Request, exc: DomainError) -> JSONResponse:
         status_code=exc.status_code,
         content={"detail": exc.message, "code": exc.code, **exc.details},
     )
+
+
+def _has_lone_surrogate(value: object) -> bool:
+    if isinstance(value, str):
+        return any(SURROGATE_MIN <= ord(ch) <= SURROGATE_MAX for ch in value)
+    if isinstance(value, dict):
+        return any(_has_lone_surrogate(v) for v in value.values())
+    if isinstance(value, (list, tuple)):
+        return any(_has_lone_surrogate(v) for v in value)
+    return False
+
+
+def _field_path(loc: list) -> str:
+    """Render a pydantic error loc (e.g. ``("body","groups",0,"id")``)
+    in the same dotted/bracketed style used by the domain layer."""
+    path = ""
+    for piece in loc:
+        if piece == "body":
+            continue
+        if isinstance(piece, int):
+            path += f"[{piece}]"
+        else:
+            path = f"{path}.{piece}" if path else str(piece)
+    return path
+
+
+@app.exception_handler(RequestValidationError)
+async def validation_exception_handler(_: Request, exc: RequestValidationError) -> JSONResponse:
+    """Normalise 422 validation errors.
+
+    Pydantic echoes the rejected input inside the error detail; when that
+    input carries an isolated UTF-16 surrogate the default handler cannot
+    UTF-8 encode the response and the request ends in a 500. Detect those
+    cases and answer with the same ``invalid_text`` contract the domain
+    layer uses; everything else keeps FastAPI's standard error shape.
+    """
+    offenders = [
+        {"field": _field_path(list(error.get("loc", []))), "type": error.get("type", "unknown")}
+        for error in exc.errors()
+        if _has_lone_surrogate(error.get("input"))
+    ]
+    if offenders:
+        return JSONResponse(
+            status_code=422,
+            content={
+                "detail": (
+                    "request contains isolated UTF-16 surrogate code unit(s); "
+                    "fix the marked field(s) before resubmitting"
+                ),
+                "code": "invalid_text",
+                "fields": offenders,
+            },
+        )
+    return JSONResponse(status_code=422, content={"detail": exc.errors()})
 
 
 @app.get("/", include_in_schema=False)

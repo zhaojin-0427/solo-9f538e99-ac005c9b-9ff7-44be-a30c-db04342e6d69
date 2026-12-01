@@ -24,6 +24,12 @@
     移入下一段（本段浪费 1 单位）。
 - **补录**（`POST /trials/{id}/groups`）：试稿后可补录旅客组，返回各组按试稿
   写法算出的正文、段数和 `within_limit` 标记。
+- **坏字符拒收**：模板、附句默认句/备选（即使该备选不会被选中）、组号及占位符
+  实值中只要出现**孤立的 UTF-16 代理码元**（U+D800–U+DFFF，无法编码为合法
+  UTF-8/JSON），新建试稿与补录一律返回 **422 `invalid_text`**，响应体为可解析
+  JSON，用 `fields[].field` 指出出错字段路径、`fields[].code_points` 列出坏码点。
+  新建被拒时**不会留下试稿**；补录整批拒收、名单不变，修正后可用原组号重交。
+  合法 emoji（代理对）与字面反斜杠原样保留；请求体中未声明的顶层字段照常忽略。
 - **待发清单**（`GET /trials/{id}/send-list`）：按试稿选定的写法生成**当前**各组
   的正文和段数；任一组超限则返回 `409 segment_limit_exceeded`，报出超限组号并
   **拒发整份清单**。
@@ -95,7 +101,19 @@ uvicorn app.main:app --reload --port 8000
 错误响应统一为 `{"detail": ..., "code": ..., ...}`，`code` 取值：
 `no_solution`、`segment_limit_exceeded`、`trial_not_found`、`group_exists`、
 `invalid_template`、`invalid_slot`、`invalid_group`、`invalid_segment_limit`、
-`too_many_slots`、`no_groups`。
+`too_many_slots`、`no_groups`、`invalid_text`。
+
+`invalid_text` 的响应额外携带 `fields`，例如：
+
+```json
+{
+  "detail": "text contains isolated UTF-16 surrogate code unit(s); fix the marked field(s) before resubmitting",
+  "code": "invalid_text",
+  "fields": [
+    {"field": "groups[0].values.meeting_point", "code_points": ["U+D83D"]}
+  ]
+}
+```
 
 ## 测试
 

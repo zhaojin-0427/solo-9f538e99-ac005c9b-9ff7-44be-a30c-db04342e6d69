@@ -96,6 +96,58 @@ def main():
             "code": exc.code, "detail": exc.message, **exc.details,
         })
 
+    # 7. Lone UTF-16 surrogate in an appended batch -> 422 invalid_text,
+    #    whole batch refused, original roster still serves the send list.
+    #    A fresh trial is used here so the send list is not already refused
+    #    by the over-limit G9 appended in step 5.
+    clean = core.create_trial(template=TEMPLATE, slots=SLOTS, segment_limit=2, groups=GROUPS_12)
+    cid = clean["trial_id"]
+    bad_batch = [
+        {"id": "G4", "values": {"shift": "Bus D", "meeting_point": "Terminal 4", "departure_time": "11:00"}},
+        {"id": "G5", "values": {"shift": "Bus E", "meeting_point": "Gate \uD83D 9", "departure_time": "12:00"}},
+    ]
+    try:
+        core.append_groups(cid, bad_batch)
+        print("ERROR: append with a lone surrogate should have been rejected")
+    except DomainError as exc:
+        show(f"7a. POST /trials/{cid}/groups (lone surrogate) -> {exc.status_code}", {
+            "code": exc.code, "detail": exc.message, **exc.details,
+        })
+    roster = [g["group_id"] for g in core.get_trial_view(cid)["groups"]]
+    print(f"7b. roster unchanged after rejection: {roster}")
+    still_serves = core.get_send_list(cid)
+    print(f"7c. send list still works: {len(still_serves['messages'])} message(s)")
+
+    # 8. Correct the bad value and resubmit both groups with the same ids.
+    fixed_batch = [
+        {"id": "G4", "values": {"shift": "Bus D", "meeting_point": "Terminal 4", "departure_time": "11:00"}},
+        {"id": "G5", "values": {"shift": "Bus E", "meeting_point": "Gate 9", "departure_time": "12:00"}},
+    ]
+    added = core.append_groups(cid, fixed_batch)
+    show("8. POST /trials/{id}/groups (corrected, same group ids) -> 201", added)
+
+    # 9. A lone surrogate in an unselected alternative rejects creation,
+    #    leaving no trial behind; a legal emoji is kept and counted as UCS-2.
+    try:
+        core.create_trial(
+            template="{shift} {meeting_point} {departure_time} {note}",
+            slots=[Slot("note", "Ok.", ("Bad \uD83D alt",))],
+            segment_limit=2,
+            groups=[{"id": "GY", "values": {"shift": "S", "meeting_point": "G", "departure_time": "T"}}],
+        )
+        print("ERROR: create with a lone surrogate should have been rejected")
+    except DomainError as exc:
+        show(f"9a. POST /trials (lone surrogate in unselected alternative) -> {exc.status_code}", {
+            "code": exc.code, **exc.details,
+        })
+    emoji_trial = core.create_trial(
+        template="{shift} {meeting_point} {departure_time}",
+        slots=[],
+        segment_limit=2,
+        groups=[{"id": "GZ", "values": {"shift": "S", "meeting_point": "Gate 😀 / A\\B", "departure_time": "T"}}],
+    )
+    show("9b. POST /trials (legal emoji + literal backslash) -> 201", emoji_trial["groups"])
+
     print("\nAll demo steps behaved as expected.")
 
 

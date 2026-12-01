@@ -36,6 +36,13 @@ MIN_ALTERNATIVES = 1
 MAX_ALTERNATIVES = 3
 SEGMENT_LIMITS = (1, 2)
 
+# UTF-16 surrogate code-unit range. After JSON decoding a *well-formed*
+# surrogate pair ("😀") becomes one astral character (U+1F600), so
+# any code point still in this range is an isolated/lone surrogate that can
+# neither be encoded as UTF-8 nor serialised to JSON.
+SURROGATE_MIN = 0xD800
+SURROGATE_MAX = 0xDFFF
+
 _NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _FORMATTER = string.Formatter()
 
@@ -173,6 +180,78 @@ def _validate_groups(groups: list[dict], existing_ids: set[str]) -> None:
 
 
 # ---------------------------------------------------------------------------
+# Lone-surrogate (broken UTF-16) validation
+# ---------------------------------------------------------------------------
+
+def _lone_surrogates(text: str) -> list[int]:
+    """Code points of any isolated UTF-16 surrogate code units in *text*."""
+    return [ord(ch) for ch in text if SURROGATE_MIN <= ord(ch) <= SURROGATE_MAX]
+
+
+def _scan_text_fields(fields: list[tuple[str, str]]) -> list[dict]:
+    """Scan ``(field_path, text)`` pairs and describe every bad field.
+
+    Returns a list of ``{"field", "code_points"}`` entries; an empty list
+    means every string is free of lone surrogate code units.
+    """
+    offenders = []
+    for path, text in fields:
+        bad = _lone_surrogates(text)
+        if bad:
+            offenders.append({"field": path, "code_points": [f"U+{cp:04X}" for cp in bad]})
+    return offenders
+
+
+def _group_text_fields(groups: list[dict], prefix: str) -> list[tuple[str, str]]:
+    fields: list[tuple[str, str]] = []
+    for index, group in enumerate(groups):
+        gid = group.get("id")
+        base = f"{prefix}[{index}]"
+        if isinstance(gid, str):
+            fields.append((f"{base}.id", gid))
+        values = group.get("values")
+        if isinstance(values, dict):
+            for key in RESERVED_FIELDS:
+                value = values.get(key)
+                if isinstance(value, str):
+                    fields.append((f"{base}.values.{key}", value))
+    return fields
+
+
+def _reject_lone_surrogates(offenders: list[dict]) -> None:
+    if offenders:
+        raise DomainError(
+            422,
+            "invalid_text",
+            "text contains isolated UTF-16 surrogate code unit(s); "
+            "fix the marked field(s) before resubmitting",
+            {"fields": offenders},
+        )
+
+
+def _validate_create_text(template: str, slots: list[Slot], groups: list[dict]) -> None:
+    """Reject lone surrogates in a trial-creation payload.
+
+    Every supplied string is inspected -- including alternatives the
+    optimiser would never choose -- so a rejected request never leaves a
+    trial draft behind.
+    """
+    fields: list[tuple[str, str]] = [("template", template)]
+    for index, slot in enumerate(slots):
+        fields.append((f"slots[{index}].name", slot.name))
+        fields.append((f"slots[{index}].default", slot.default))
+        for alt_index, text in enumerate(slot.alternatives):
+            fields.append((f"slots[{index}].alternatives[{alt_index}]", text))
+    fields.extend(_group_text_fields(groups, "groups"))
+    _reject_lone_surrogates(_scan_text_fields(fields))
+
+
+def _validate_append_text(groups: list[dict]) -> None:
+    """Reject lone surrogates in a group-append payload (whole batch or none)."""
+    _reject_lone_surrogates(_scan_text_fields(_group_text_fields(groups, "groups")))
+
+
+# ---------------------------------------------------------------------------
 # Composition and measurement
 # ---------------------------------------------------------------------------
 
@@ -281,6 +360,10 @@ def _trial_view(trial: Trial) -> dict:
 
 def create_trial(template: str, slots: list[Slot], segment_limit: int, groups: list[dict]) -> dict:
     """Validate, solve the wording, store the trial and return its view."""
+    # Broken UTF-16 is checked before any business rule so every surrogate
+    # failure is reported uniformly as 422 invalid_text, regardless of where
+    # the bad code point sits. Nothing is stored until all checks pass.
+    _validate_create_text(template, slots, groups)
     _validate_slots(slots)
     _validate_template(template, slots)
     _validate_segment_limit(segment_limit)
@@ -312,8 +395,14 @@ def get_trial_view(trial_id: str) -> dict:
 
 
 def append_groups(trial_id: str, groups: list[dict]) -> dict:
-    """Record additional passenger groups on an existing trial."""
+    """Record additional passenger groups on an existing trial.
+
+    The whole batch is rejected (422 ``invalid_text``) when any group id or
+    placeholder value carries an isolated UTF-16 surrogate, and no group is
+    recorded so the existing roster stays usable.
+    """
     trial = _get_trial(trial_id)
+    _validate_append_text(groups)
     _validate_groups(groups, existing_ids=set(trial.groups))
     added = []
     for group in groups:

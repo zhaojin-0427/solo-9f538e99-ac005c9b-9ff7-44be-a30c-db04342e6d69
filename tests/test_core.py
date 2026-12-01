@@ -334,5 +334,143 @@ class TestTrialFlow(unittest.TestCase):
         self.assertEqual(core.get_trial_view(tid)["choices"]["note"]["option"], 0)
 
 
+class TestLoneSurrogateValidation(unittest.TestCase):
+    """Isolated UTF-16 surrogate code units must be rejected with 422.
+
+    Such code points survive JSON parsing as Python strings but cannot be
+    UTF-8/JSON encoded, which previously raised a 500 and corrupted the
+    trial store.
+    """
+
+    def setUp(self):
+        core.reset_store()
+
+    def _kwargs(self, **overrides):
+        kwargs = dict(
+            template=TEMPLATE,
+            slots=[Slot("note", "Ok.", ("Short.",))],
+            segment_limit=2,
+            groups=[group("G1")],
+        )
+        kwargs.update(overrides)
+        return kwargs
+
+    def test_create_rejects_surrogate_in_group_value_and_stores_nothing(self):
+        bad = {"id": "G1", "values": {"shift": "S1", "meeting_point": "Gate \uD83D 9", "departure_time": "08:00"}}
+        with self.assertRaises(DomainError) as ctx:
+            core.create_trial(**self._kwargs(groups=[bad]))
+        self.assertEqual(ctx.exception.status_code, 422)
+        self.assertEqual(ctx.exception.code, "invalid_text")
+        offenders = ctx.exception.details["fields"]
+        self.assertEqual(offenders[0]["field"], "groups[0].values.meeting_point")
+        self.assertEqual(offenders[0]["code_points"], ["U+D83D"])
+        # Rejected creation must leave no trial behind.
+        self.assertEqual(core._TRIALS, {})
+
+    def test_create_rejects_lone_low_surrogate(self):
+        bad = group("G1", point="Gate \uDC00")
+        with self.assertRaises(DomainError) as ctx:
+            core.create_trial(**self._kwargs(groups=[bad]))
+        self.assertEqual(ctx.exception.code, "invalid_text")
+        self.assertIn("U+DC00", ctx.exception.details["fields"][0]["code_points"])
+
+    def test_append_rejects_surrogate_in_group_id(self):
+        tid = core.create_trial(**self._kwargs())["trial_id"]
+        bad = {"id": "G\uD83D", "values": {"shift": "S2", "meeting_point": "Gate 2", "departure_time": "09:00"}}
+        with self.assertRaises(DomainError) as ctx:
+            core.append_groups(tid, [bad])
+        self.assertEqual(ctx.exception.status_code, 422)
+        self.assertEqual(ctx.exception.code, "invalid_text")
+        self.assertEqual(ctx.exception.details["fields"][0]["field"], "groups[0].id")
+        view = core.get_trial_view(tid)
+        self.assertEqual([g["group_id"] for g in view["groups"]], ["G1"])
+
+    def test_create_rejects_surrogate_in_template(self):
+        template = "Shuttle {shift} at {departure_time} from {meeting_point}. \uDFFF"
+        with self.assertRaises(DomainError) as ctx:
+            core.create_trial(**self._kwargs(template=template, slots=[]))
+        self.assertEqual(ctx.exception.code, "invalid_text")
+        self.assertEqual(ctx.exception.details["fields"][0]["field"], "template")
+
+    def test_create_rejects_surrogate_in_slot_default(self):
+        slots = [Slot("note", "Bad \uD83D default", ("Short.",))]
+        with self.assertRaises(DomainError) as ctx:
+            core.create_trial(**self._kwargs(slots=slots))
+        self.assertEqual(ctx.exception.details["fields"][0]["field"], "slots[0].default")
+
+    def test_create_rejects_surrogate_even_in_unselected_alternative(self):
+        # The default sentence fits, so the optimizer would never pick this
+        # alternative; the request must still be refused atomically.
+        slots = [Slot("note", "Ok.", ("Bad \uD83D alternative",))]
+        with self.assertRaises(DomainError) as ctx:
+            core.create_trial(**self._kwargs(slots=slots))
+        self.assertEqual(ctx.exception.code, "invalid_text")
+        self.assertEqual(
+            ctx.exception.details["fields"][0]["field"],
+            "slots[0].alternatives[0]",
+        )
+        self.assertEqual(core._TRIALS, {})
+
+    def test_all_offending_fields_are_reported_together(self):
+        bad = group("G1", point="Gate \uDC00")
+        template = "Shuttle {shift} at {departure_time} from {meeting_point}. {note} \uD83D"
+        with self.assertRaises(DomainError) as ctx:
+            core.create_trial(
+                **self._kwargs(template=template, groups=[bad])
+            )
+        paths = {item["field"] for item in ctx.exception.details["fields"]}
+        self.assertEqual(
+            paths,
+            {"template", "groups[0].values.meeting_point"},
+        )
+
+    def test_append_batch_rejected_atomically_and_roster_stays_usable(self):
+        tid = core.create_trial(**self._kwargs())["trial_id"]
+        batch = [
+            group("G2"),
+            group("G3", point="Gate \uD83D 9"),
+        ]
+        with self.assertRaises(DomainError) as ctx:
+            core.append_groups(tid, batch)
+        self.assertEqual(ctx.exception.status_code, 422)
+        self.assertEqual(ctx.exception.code, "invalid_text")
+        # Nothing from the rejected batch was recorded...
+        view = core.get_trial_view(tid)
+        self.assertEqual([g["group_id"] for g in view["groups"]], ["G1"])
+        # ...and the dispatcher can still inspect the trial and fetch its list.
+        send_list = core.get_send_list(tid)
+        self.assertEqual([m["group_id"] for m in send_list["messages"]], ["G1"])
+
+    def test_corrected_batch_can_be_resubmitted_with_same_group_numbers(self):
+        tid = core.create_trial(**self._kwargs())["trial_id"]
+        with self.assertRaises(DomainError):
+            core.append_groups(tid, [group("G3", point="Gate \uD83D 9")])
+        # Fix the value and resubmit using the very same group id.
+        result = core.append_groups(tid, [group("G3", point="Gate 9")])
+        self.assertEqual(result["total_groups"], 2)
+        messages = core.get_send_list(tid)["messages"]
+        self.assertEqual([m["group_id"] for m in messages], ["G1", "G3"])
+
+    def test_well_formed_emoji_and_literal_backslash_are_preserved(self):
+        g = {"id": "G1", "values": {"shift": "S1", "meeting_point": "Gate 😀 / A\\B", "departure_time": "08:00"}}
+        view = core.create_trial(
+            template="{shift} {meeting_point} {departure_time}",
+            slots=[], segment_limit=2, groups=[g],
+        )
+        message = view["groups"][0]["message"]
+        self.assertIn("😀", message)
+        self.assertIn("A\\B", message)  # single literal backslash kept verbatim
+        # The astral emoji flips the message to UCS-2 and costs 2 code units.
+        self.assertEqual(view["groups"][0]["encoding"], "ucs2")
+        self.assertEqual(count_segments(message).units, view["groups"][0]["units"])
+
+    def test_literal_backslash_is_gsm7_extended_two_units(self):
+        # Without any non-GSM character the backslash stays in the GSM-7
+        # alphabet and is charged as an extended character (2 units).
+        self.assertEqual(count_segments("A\\B").encoding, "gsm7")
+        self.assertEqual(count_segments("A\\B").units, 4)   # 1 + 2 + 1
+        self.assertEqual(count_segments("AxB").units, 3)
+
+
 if __name__ == "__main__":
     unittest.main()
