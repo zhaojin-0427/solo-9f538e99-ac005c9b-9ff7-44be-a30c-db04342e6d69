@@ -1,0 +1,4 @@
+# Dev-only dependencies (unit/API tests). Installed into the image as well
+# so `docker compose exec app python -m unittest discover -s tests -v` works.
+pytest>=8.0,<9.0
+httpx>=0.27,<1.0
